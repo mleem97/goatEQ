@@ -1,101 +1,107 @@
 name: Build Extensions
-
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
-
-permissions:
-  contents: write
+permissions: {}
+concurrency:
+  group: goateq-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build Extension Packages
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Read version from manifest
-        id: version
-        run: |
-          VERSION=$(jq -r '.version' chromium/manifest.json)
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Building goatEQ v$VERSION"
-
-      - name: Install dependencies and build CSS
-        run: |
-          npm ci
-          npm run build:css
-
-      - name: Build Chromium Extension (.zip)
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          mkdir -p dist
-          tmpdir=$(mktemp -d)
-          cp chromium/*.json chromium/*.js chromium/*.html chromium/*.css chromium/*.png "$tmpdir/" 2>/dev/null
-          cd "$tmpdir" && zip -r "$GITHUB_WORKSPACE/dist/goatEQ-v${VERSION}-chrome.zip" . && cd "$GITHUB_WORKSPACE"
-          rm -rf "$tmpdir"
-
-      - name: Build Edge Extension (.zip)
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          mkdir -p dist
-          tmpdir=$(mktemp -d)
-          cp edge/*.json edge/*.js edge/*.html edge/*.css edge/*.png "$tmpdir/" 2>/dev/null
-          cd "$tmpdir" && zip -r "$GITHUB_WORKSPACE/dist/goatEQ-v${VERSION}-edge.zip" . && cd "$GITHUB_WORKSPACE"
-          rm -rf "$tmpdir"
-
-      - name: Build Firefox Extension (.xpi)
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          mkdir -p dist
-          tmpdir=$(mktemp -d)
-          cp firefox/*.json firefox/*.js firefox/*.html firefox/*.css firefox/*.png "$tmpdir/" 2>/dev/null
-          cd "$tmpdir" && zip -r "$GITHUB_WORKSPACE/dist/goatEQ-v${VERSION}-firefox.xpi" . && cd "$GITHUB_WORKSPACE"
-          rm -rf "$tmpdir"
-
-      - name: List build artifacts
-        run: ls -lh dist/
-
-      - name: Upload Chrome artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          name: goatEQ-chrome
-          path: dist/*-chrome.zip
-
-      - name: Upload Firefox artifact
-        uses: actions/upload-artifact@v4
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          name: goatEQ-firefox
-          path: dist/*-firefox.xpi
-
-      - name: Upload Edge artifact
-        uses: actions/upload-artifact@v4
+          node-version: "24"
+      - name: Require release tags to match the tested version on main
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          test "$TAG" = "v$(jq -er .version chromium/manifest.json)"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - run: npm ci --ignore-scripts
+      - run: npm run build:css
+      - run: python3 scripts/package-extensions.py
+      - run: cd dist && sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: goatEQ-edge
-          path: dist/*-edge.zip
+          name: goateq-build
+          path: dist/
+          if-no-files-found: error
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        # softprops/action-gh-release v2.6.2 pinned to a full commit SHA.
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
+  attest:
+    if: github.repository == 'mleem97/goatEQ' && github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: "goatEQ v${{ steps.version.outputs.version }}"
-          body: |
-            ## goatEQ v${{ steps.version.outputs.version }}
+          name: goateq-build
+          path: dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        id: provenance
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.xpi
+      - name: Stage portable bundle
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: install -m 0644 "$BUNDLE" provenance.sigstore.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: goateq-provenance
+          path: provenance.sigstore.jsonl
+          if-no-files-found: error
 
-            **Gain Optimization & Audio Treatment** for your browser.
-
-            ### Downloads
-            | Browser | File | Install |
-            |---------|------|---------|
-            | 🟢 Chrome | `goatEQ-*-chrome.zip` | Unzip → `chrome://extensions/` → Load unpacked |
-            | 🔵 Edge | `goatEQ-*-edge.zip` | Unzip → `edge://extensions/` → Load unpacked |
-            | 🟠 Firefox | `goatEQ-*-firefox.xpi` | Drag into Firefox or `about:addons` → Install from file |
-          files: dist/*
-          generate_release_notes: true
+  publish:
+    needs: [build, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: goateq-build
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: goateq-provenance
+          path: dist
+      - name: Verify the exact distribution files before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+          files=("dist/goatEQ-$TAG-chrome.zip" "dist/goatEQ-$TAG-edge.zip" "dist/goatEQ-$TAG-firefox.xpi")
+          for file in "${files[@]}"; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" \
+              --source-ref "refs/tags/$TAG" --deny-self-hosted-runners \
+              --predicate-type https://slsa.dev/provenance/v1 --bundle dist/provenance.sigstore.jsonl
+          done
+          gh release create "$TAG" "${files[@]}" dist/SHA256SUMS dist/provenance.sigstore.jsonl \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
