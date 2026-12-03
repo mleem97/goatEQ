@@ -118,3 +118,19 @@ If **goatEQ** makes your web audio sound greatest of all time, consider supporti
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+### Release provenance
+
+The GitHub release workflow tests the exact extension archives, then verifies
+a signed SLSA Provenance v1 statement for each download before publication.
+Edge uses the Chromium MV3 package. Firefox's generated XPI is not an
+Mozilla-signed store download; the SLSA signature attests build provenance,
+not browser signing or review. No formal SLSA level is claimed without a
+successful hosted release and verification.
+
+```bash
+gh attestation verify goatEQ-v1.0.0-chrome.zip --repo mleem97/goatEQ \
+  --signer-workflow mleem97/goatEQ/.github/workflows/build.yml \
+  --source-ref refs/tags/v1.0.0 --deny-self-hosted-runners \
+  --predicate-type https://slsa.dev/provenance/v1 --bundle provenance.sigstore.jsonl
+```
